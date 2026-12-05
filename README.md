@@ -97,8 +97,22 @@ unless you say otherwise: `{ songs: { minSong: 12 } }`.
 ### WebGPU and WebAssembly
 
 WebGPU is the default. Use HTTPS or localhost and a browser with WebGPU support.
-You can select `executionProvider: 'wasm'` to run on the CPU instead. The package
-uses the provider you select and reports errors if it can't run.
+On devices with `shader-f16` support, the tracker converts the FP32 model to
+mixed-precision FP16 when loading (pass `fp16: false` to stay in FP32). You can
+select `executionProvider: 'wasm'` to run on the CPU instead. The package uses
+the provider you select and reports errors if it can't run.
+
+Multi-threaded WASM is much faster on the CPU, and is enabled automatically
+(up to 8 threads, or override with `wasmThreads`) when the page is cross-origin
+isolated. Serve your page and worker assets with these response headers:
+
+```http
+Cross-Origin-Opener-Policy: same-origin
+Cross-Origin-Embedder-Policy: require-corp
+```
+
+Without those headers, `SharedArrayBuffer` isn't available and WASM falls back to
+a single thread. The demo's `vite.config.ts` sets them for local development.
 
 ONNX Runtime needs its matching runtime files. For Vite development, exclude
 `onnxruntime-web` from `optimizeDeps`, as the demo does, so the runtime can find

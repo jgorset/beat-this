@@ -7,18 +7,102 @@ const STEP = 0.5;
 const COLUMNS = model.features;
 
 /** scipy's one-dimensional filters with mode='nearest': the window for size n starts n // 2 before each element. */
-function windowed(values: ArrayLike<number>, size: number, reduce: (window: Float64Array) => number) {
-    const n = values.length, out = new Float64Array(n), window = new Float64Array(size), before = size >> 1;
+export function maximumFilter(values: ArrayLike<number>, size: number) {
+    const n = values.length, out = new Float64Array(n);
+    if (!n) return out;
+    if (size <= 1) { for (let i = 0; i < n; i++) out[i] = values[i]; return out; }
+    const before = size >> 1, after = size - 1 - before;
+    const deque = new Int32Array(n);
+    let head = 0, tail = 0, pushed = -1;
     for (let i = 0; i < n; i++) {
-        for (let k = 0; k < size; k++) window[k] = values[Math.min(Math.max(i - before + k, 0), n - 1)];
-        out[i] = reduce(window);
+        const hi = i + after < n ? i + after : n - 1;
+        while (pushed < hi) {
+            pushed++;
+            const v = values[pushed];
+            while (tail > head && values[deque[tail - 1]] <= v) tail--;
+            deque[tail++] = pushed;
+        }
+        const lo = i - before;
+        while (head < tail && deque[head] < lo) head++;
+        out[i] = values[deque[head]];
     }
     return out;
 }
-export const maximumFilter = (values: ArrayLike<number>, size: number) => windowed(values, size, w => w.reduce((a, b) => Math.max(a, b)));
-export const minimumFilter = (values: ArrayLike<number>, size: number) => windowed(values, size, w => w.reduce((a, b) => Math.min(a, b)));
-export const uniformFilter = (values: ArrayLike<number>, size: number) => windowed(values, size, w => w.reduce((a, b) => a + b) / size);
-export const medianFilter = (values: ArrayLike<number>, size: number) => windowed(values, size, w => w.slice().sort()[size >> 1]);
+
+export function minimumFilter(values: ArrayLike<number>, size: number) {
+    const n = values.length, out = new Float64Array(n);
+    if (!n) return out;
+    if (size <= 1) { for (let i = 0; i < n; i++) out[i] = values[i]; return out; }
+    const before = size >> 1, after = size - 1 - before;
+    const deque = new Int32Array(n);
+    let head = 0, tail = 0, pushed = -1;
+    for (let i = 0; i < n; i++) {
+        const hi = i + after < n ? i + after : n - 1;
+        while (pushed < hi) {
+            pushed++;
+            const v = values[pushed];
+            while (tail > head && values[deque[tail - 1]] >= v) tail--;
+            deque[tail++] = pushed;
+        }
+        const lo = i - before;
+        while (head < tail && deque[head] < lo) head++;
+        out[i] = values[deque[head]];
+    }
+    return out;
+}
+
+export function uniformFilter(values: ArrayLike<number>, size: number) {
+    const n = values.length, out = new Float64Array(n);
+    if (!n) return out;
+    if (size <= 1) { for (let i = 0; i < n; i++) out[i] = values[i]; return out; }
+    const prefix = new Float64Array(n + 1);
+    for (let i = 0; i < n; i++) prefix[i + 1] = prefix[i] + values[i];
+    const before = size >> 1, invSize = 1 / size;
+    const firstVal = values[0], lastVal = values[n - 1];
+    for (let i = 0; i < n; i++) {
+        const rawLo = i - before, rawHi = rawLo + size;
+        const leftPad = rawLo < 0 ? -rawLo : 0;
+        const rightPad = rawHi > n ? rawHi - n : 0;
+        const lo = rawLo < 0 ? 0 : rawLo;
+        const hi = rawHi > n ? n : rawHi;
+        out[i] = (prefix[hi] - prefix[lo] + leftPad * firstVal + rightPad * lastVal) * invSize;
+    }
+    return out;
+}
+
+export function medianFilter(values: ArrayLike<number>, size: number) {
+    const n = values.length, out = new Float64Array(n);
+    if (!n) return out;
+    if (size <= 1) { for (let i = 0; i < n; i++) out[i] = values[i]; return out; }
+    const before = size >> 1, mid = size >> 1;
+    const sorted = new Float64Array(size);
+    const clampIdx = (idx: number) => idx < 0 ? 0 : idx >= n ? n - 1 : idx;
+    for (let k = 0; k < size; k++) sorted[k] = values[clampIdx(k - before)];
+    sorted.sort();
+    out[0] = sorted[mid];
+    for (let i = 1; i < n; i++) {
+        const outVal = values[clampIdx(i - 1 - before)];
+        const inVal = values[clampIdx(i - before + size - 1)];
+        if (outVal !== inVal) {
+            // Binary search for outVal to remove, then binary search for inVal to insert.
+            let lo = 0, hi = size;
+            while (lo < hi) { const m = (lo + hi) >> 1; if (sorted[m] < outVal) lo = m + 1; else hi = m; }
+            const remIdx = lo;
+            lo = 0; hi = size;
+            while (lo < hi) { const m = (lo + hi) >> 1; if (sorted[m] < inVal) lo = m + 1; else hi = m; }
+            let insIdx = lo;
+            if (insIdx > remIdx) {
+                insIdx--;
+                if (insIdx > remIdx) sorted.copyWithin(remIdx, remIdx + 1, insIdx + 1);
+            } else if (insIdx < remIdx) {
+                sorted.copyWithin(insIdx + 1, insIdx, remIdx);
+            }
+            sorted[insIdx] = inVal;
+        }
+        out[i] = sorted[mid];
+    }
+    return out;
+}
 
 export function median(values: ArrayLike<number>) {
     const sorted = Float64Array.from(values).sort(), middle = sorted.length >> 1;
@@ -177,20 +261,31 @@ export function findPeaks(values: ArrayLike<number>, height: number, distance: n
 }
 
 /** Move a detected change to the exact moment the sound switches, or to the end of a silence. */
-function refine(mel: Float32Array, time: number, quietBelow: number, search = 2.5) {
+function refine(mel: Float32Array, levels: Float32Array, time: number, quietBelow: number, search = 2.5) {
     const frames = mel.length / BANDS, centre = Math.round(time * FRAME_RATE), span = 25;
     const first = Math.max(30, centre - search * FRAME_RATE), last = Math.min(frames - 30, centre + search * FRAME_RATE);
     if (last <= first) return time;
-    const level = (frame: number) => { let total = 0; for (let band = 0; band < BANDS; band++) total += mel[frame * BANDS + band]; return total / BANDS; };
     let lastQuiet = -1, quiet = 0;
-    for (let frame = first; frame < last; frame++) if (level(frame) < quietBelow) { quiet++; lastQuiet = frame; }
+    for (let frame = first; frame < last; frame++) if (levels[frame] < quietBelow) { quiet++; lastQuiet = frame; }
     if (quiet >= 10) return (lastQuiet + 1) / FRAME_RATE;       // a silence: the new song starts where the sound returns
     let best = first, strongest = -1;
     const before = new Float64Array(BANDS), after = new Float64Array(BANDS);
+    // Initialize sliding sums at frame = first
+    for (let k = 1; k <= span; k++) {
+        const bOff = (first - k) * BANDS, aOff = (first + k - 1) * BANDS;
+        for (let band = 0; band < BANDS; band++) {
+            before[band] += mel[bOff + band];
+            after[band] += mel[aOff + band];
+        }
+    }
     for (let frame = first; frame < last; frame++) {
-        before.fill(0); after.fill(0);
-        for (let k = 1; k <= span; k++) for (let band = 0; band < BANDS; band++) {
-            before[band] += mel[(frame - k) * BANDS + band]; after[band] += mel[(frame + k - 1) * BANDS + band];
+        if (frame > first) {
+            const dropB = (frame - 1 - span) * BANDS, addB = (frame - 1) * BANDS;
+            const dropA = (frame - 1) * BANDS, addA = (frame + span - 1) * BANDS;
+            for (let band = 0; band < BANDS; band++) {
+                before[band] += mel[addB + band] - mel[dropB + band];
+                after[band] += mel[addA + band] - mel[dropA + band];
+            }
         }
         let novelty = 0;
         for (let band = 0; band < BANDS; band++) novelty += Math.abs(before[band] - after[band]);
@@ -217,11 +312,13 @@ export function detectChanges(mel: Float32Array, beats: ArrayLike<number>, optio
     const near = maximumFilter(broken, 2 * Math.floor(3 / STEP) + 1);        // within 3 s
     const peaks = findPeaks(smooth.map((value, k) => near[k] > 0 ? value : 0), threshold, Math.max(1, Math.floor(minSong / STEP)));
     const levels = new Float32Array(frames);
+    const invBands = 1 / BANDS;
     for (let frame = 0; frame < frames; frame++) {
         let total = 0;
-        for (let band = 0; band < BANDS; band++) total += mel[frame * BANDS + band];
-        levels[frame] = total / BANDS;
+        const base = frame * BANDS;
+        for (let band = 0; band < BANDS; band++) total += mel[base + band];
+        levels[frame] = total * invBands;
     }
     const quietBelow = 0.25 * median(levels), duration = frames / FRAME_RATE;
-    return peaks.map(peak => refine(mel, times[peak], quietBelow)).filter(time => time > 5 && time < duration - 5);
+    return peaks.map(peak => refine(mel, levels, times[peak], quietBelow)).filter(time => time > 5 && time < duration - 5);
 }

@@ -3,8 +3,9 @@ import { readFileSync } from 'node:fs';
 import { mock, test } from 'node:test';
 import * as ort from 'onnxruntime-web/webgpu';
 import { changeProbability, detectChanges, findPeaks, maximumFilter, medianFilter, minimumFilter, uniformFilter } from '../dist/changes.js';
+import { convertOnnxToMixedFp16 } from '../dist/fp16.js';
 import { createBeatThis } from '../dist/index.js';
-import { countBars, fillHoles, overlappedScores, passCount, preferContext } from '../dist/songs.js';
+import { countBars, fillHoles, inferSongs, overlappedScores, passCount, preferContext } from '../dist/songs.js';
 
 const logits = (frames, peaks, high = 4) => { const out = new Float32Array(frames).fill(-4); for (const time of peaks) out[Math.round(time * 50)] = high; return out; };
 const every = (from, to, step) => Array.from({length:Math.round((to - from) / step)}, (_,i) => +(from + i * step).toFixed(2));
@@ -14,9 +15,44 @@ test('filters and peak picking match scipy', () => {
     assert.deepEqual([...maximumFilter([1,5,2,0,3],3)], [5,5,5,3,3]);
     assert.deepEqual([...minimumFilter([1,5,2,0,3],3)], [1,1,0,0,0]);
     assert.deepEqual([...medianFilter([9,1,2,8,3],3)], [9,2,2,3,3]);
+    // Verify fast O(n) / sliding-window filters match naive mode='nearest' on larger signals and sizes.
+    const sig = Array.from({length: 60}, (_, i) => Math.sin(i * .7) + (i % 7 === 0 ? 2 : 0));
+    for (const size of [1, 2, 5, 11, 21, 75]) {
+        const before = size >> 1;
+        const win = (i) => Array.from({length: size}, (_, k) => sig[Math.min(Math.max(i - before + k, 0), sig.length - 1)]);
+        const maxRef = sig.map((_, i) => Math.max(...win(i)));
+        const minRef = sig.map((_, i) => Math.min(...win(i)));
+        const uniRef = sig.map((_, i) => win(i).reduce((a, b) => a + b, 0) / size);
+        const medRef = sig.map((_, i) => win(i).sort((a, b) => a - b)[before]);
+        assert.deepEqual([...maximumFilter(sig, size)], maxRef);
+        assert.deepEqual([...minimumFilter(sig, size)], minRef);
+        assert.deepEqual([...medianFilter(sig, size)], medRef);
+        const uniAct = uniformFilter(sig, size);
+        for (let i = 0; i < sig.length; i++) assert.ok(Math.abs(uniAct[i] - uniRef[i]) < 1e-12);
+    }
     assert.deepEqual(findPeaks([0,2,0,3,3,0,1,0],0,1), [1,3,6]);
     assert.deepEqual(findPeaks([0,2,0,3,3,0,1,0],2,1), [1,3]);
     assert.deepEqual(findPeaks([0,2,0,3,0,1,0],0,3), [3]);
+});
+
+test('FP16 converter leaves non-ONNX buffers untouched and converts FP32 MatMul weights to FP16', () => {
+    const junk = new Uint8Array([0]);
+    assert.equal(convertOnnxToMixedFp16(junk), junk);
+    // Build a minimal valid ONNX GraphProto with input 'x' (FLOAT), initializer 'w' (FLOAT), MatMul -> 'y'.
+    const enc = new TextEncoder();
+    const varint = (v) => { const a = []; while (v >= 0x80) { a.push((v & 0x7f) | 0x80); v >>>= 7; } a.push(v); return a; };
+    const ld = (fn, bytes) => [...varint((fn << 3) | 2), ...varint(bytes.length), ...bytes];
+    const str = (fn, s) => ld(fn, [...enc.encode(s)]);
+    const vi = (name, elemType) => [...str(1, name), ...ld(2, ld(1, [...varint((1 << 3) | 0), ...varint(elemType)]))];
+    const f32Bytes = [...new Uint8Array(Float32Array.of(1.5, -2.25).buffer)];
+    const init = [...varint((2 << 3) | 0), 1, ...str(8, 'w'), ...ld(9, f32Bytes)];
+    const node = [...str(1, 'x'), ...str(1, 'w'), ...str(2, 'y'), ...str(3, '/block/MatMul'), ...str(4, 'MatMul')];
+    const graph = [...ld(1, node), ...ld(5, init), ...ld(11, vi('x', 1)), ...ld(12, vi('y', 1))];
+    const model = new Uint8Array(ld(7, graph));
+    const converted = convertOnnxToMixedFp16(model);
+    assert.notEqual(converted, model);
+    // Converting an already-FP16 model is a no-op.
+    assert.equal(convertOnnxToMixedFp16(converted), converted);
 });
 
 test('the song-change model gives the probabilities it was exported with', () => {
@@ -91,4 +127,26 @@ test('silence has no song changes, and the tracker reports changes only when ask
         assert.deepEqual([...stages],['Reading audio','Beat This inference']);
         await tracker.dispose();
     } finally { mock.restoreAll(); }
+});
+
+test('inferSongs reuses uncontaminated Pass-1 windows in Pass 2', async () => {
+    // Two distinct 4000-frame sections separated by a silence at frame 4000 (80 s) so a change is detected.
+    const frames = 8000, mel = new Float32Array(frames * 128);
+    for (let f = 0; f < frames; f++) {
+        const silent = f >= 3950 && f < 4050;
+        for (let b = 0; b < 128; b++) mel[f * 128 + b] = silent ? 0 : (f < 4000 ? (b < 64 ? 3 : 0.5) : (b >= 64 ? 3 : 0.5));
+    }
+    let calls = 0;
+    const session = {
+        async run({spect}) {
+            calls++;
+            const count = spect.dims[1], b = new Float32Array(count).fill(-4), d = new Float32Array(count).fill(-4);
+            for (let i = 0; i < count; i += 25) { b[i] = 4; if (i % 100 === 0) d[i] = 4; }
+            return {beat: new ort.Tensor('float32', b, [1, count]), downbeat: new ort.Tensor('float32', d, [1, count])};
+        },
+    };
+    const res = await inferSongs(session, mel);
+    assert.ok(res.changes.length >= 1, 'expected at least one song change');
+    // Pass 1 takes passCount(8000) = 10 calls; Pass 2 should reuse interior windows instead of running another ~10 calls.
+    assert.ok(calls < 15, `expected Pass-1 window reuse to keep calls < 15, got ${calls}`);
 });

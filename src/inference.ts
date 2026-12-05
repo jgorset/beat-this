@@ -4,6 +4,11 @@ import { BANDS, postprocess } from './dsp.js';
 export type Progress = (stage: string, completed?: number, total?: number) => void;
 export type FeatureWindow = (first: number, count: number) => Promise<Float32Array>;
 
+function allFinite(values: Float32Array) {
+    for (let i = 0, n = values.length; i < n; i++) { const v = values[i]; if (v - v !== 0) return false; }
+    return true;
+}
+
 /** Run reference-sized windows against a compatible Beat This! ONNX session. */
 export async function inferBeatThis(session: ort.InferenceSession, frames: number,
     input: FeatureWindow, progress: Progress = () => {}, signal?: AbortSignal) {
@@ -26,9 +31,12 @@ export async function inferBeatThis(session: ort.InferenceSession, frames: numbe
         const features = await input(first, stop - first);
         signal?.throwIfAborted();
         if (!(features instanceof Float32Array) || features.length !== (stop - first) * BANDS
-            || features.some(value => !Number.isFinite(value))) throw new TypeError('Invalid feature window.');
-        const window = new Float32Array(count * BANDS);
-        window.set(features, left * BANDS);
+            || !allFinite(features)) throw new TypeError('Invalid feature window.');
+        const window = (left === 0 && right === 0) ? features : (() => {
+            const padded = new Float32Array(count * BANDS);
+            padded.set(features, left * BANDS);
+            return padded;
+        })();
         const spect = new ort.Tensor('float32', window, [1, count, BANDS]);
         let result: ort.InferenceSession.ReturnType | undefined;
         try {
@@ -36,7 +44,7 @@ export async function inferBeatThis(session: ort.InferenceSession, frames: numbe
             signal?.throwIfAborted();
             const b = result.beat?.data, d = result.downbeat?.data;
             if (!(b instanceof Float32Array) || !(d instanceof Float32Array) || b.length !== count || d.length !== count
-                || b.some(value => !Number.isFinite(value)) || d.some(value => !Number.isFinite(value))) {
+                || !allFinite(b) || !allFinite(d)) {
                 throw new TypeError('Invalid Beat This model output.');
             }
             for (let i = Math.max(border, writtenUntil - start); i < count - border; i++) {

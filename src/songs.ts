@@ -24,6 +24,112 @@ const sigmoid = (value: number) => 1 / (1 + Math.exp(-Math.min(Math.max(value, -
 const round = (value: number) => { const down = Math.floor(value), rest = value - down; return rest > 0.5 || (rest === 0.5 && down % 2) ? down + 1 : down; };
 const gaps = (times: ArrayLike<number>) => Float64Array.from({ length: Math.max(0, times.length - 1) }, (_, i) => times[i + 1] - times[i]);
 
+type CachedPass = { beat: Float32Array; downbeat: Float32Array; clarity: Float64Array };
+
+function allFinite(values: Float32Array) {
+    for (let i = 0, n = values.length; i < n; i++) { const v = values[i]; if (v - v !== 0) return false; }
+    return true;
+}
+
+async function runSinglePass(session: ort.InferenceSession, mel: Float32Array, absStart: number, signal?: AbortSignal): Promise<CachedPass> {
+    signal?.throwIfAborted();
+    const spect = new ort.Tensor('float32', mel.slice(absStart * BANDS, (absStart + SIZE) * BANDS), [1, SIZE, BANDS]);
+    let result: ort.InferenceSession.ReturnType | undefined;
+    try {
+        result = await session.run({ spect });
+        signal?.throwIfAborted();
+        const b = result.beat?.data, d = result.downbeat?.data;
+        if (!(b instanceof Float32Array) || !(d instanceof Float32Array) || b.length !== SIZE || d.length !== SIZE
+            || !allFinite(b) || !allFinite(d)) {
+            throw new TypeError('Invalid Beat This model output.');
+        }
+        const probs = new Float32Array(SIZE);
+        for (let i = 0; i < SIZE; i++) probs[i] = sigmoid(b[i]);
+        // How clearly this pass hears a beat around each frame, smoothed over about 3 s.
+        const clarity = uniformFilter(maximumFilter(probs, 25), 150);
+        return { beat: b.slice(), downbeat: d.slice(), clarity };
+    } finally {
+        spect.dispose();
+        for (const tensor of Object.values(result ?? {})) tensor.dispose();
+    }
+}
+
+async function overlappedScoresWithCache(
+    session: ort.InferenceSession,
+    mel: Float32Array,
+    first = 0,
+    last = mel.length / BANDS,
+    progress: (passes: number) => void = () => {},
+    signal?: AbortSignal,
+    cache?: Map<number, CachedPass>,
+    reuseContained = false,
+): Promise<Scores> {
+    const frames = last - first;
+    if (frames <= SIZE) {
+        const result = await inferBeatThis(session, frames,
+            async (start, count) => mel.slice((first + start) * BANDS, (first + start + count) * BANDS), undefined, signal);
+        const beat = new Float32Array(frames), downbeat = new Float32Array(frames);
+        for (let i = 0; i < frames; i++) { beat[i] = result.scores[2 * i]; downbeat[i] = result.scores[2 * i + 1]; }
+        progress(1);
+        return { beat, downbeat, permissive: beat.slice() };
+    }
+    let starts: number[];
+    if (reuseContained && cache && cache.size > 0) {
+        // Reuse every cached Pass-1 window strictly inside [first, last], and add only boundary/gap passes.
+        const contained: number[] = [];
+        for (const absStart of cache.keys()) {
+            if (absStart >= first && absStart + SIZE <= last) contained.push(absStart - first);
+        }
+        contained.sort((a, b) => a - b);
+        const set = new Set<number>(contained);
+        const lastStart = frames - SIZE;
+        set.add(0);
+        set.add(lastStart);
+        starts = [...set].sort((a, b) => a - b);
+        // Ensure no consecutive starts are further than HOP apart.
+        const filled: number[] = [starts[0]];
+        for (let i = 1; i < starts.length; i++) {
+            let prev = filled[filled.length - 1];
+            const next = starts[i];
+            while (next - prev > HOP) {
+                prev += HOP;
+                filled.push(prev);
+            }
+            filled.push(next);
+        }
+        starts = filled;
+    } else {
+        starts = [];
+        for (let start = 0; start < frames - SIZE; start += HOP) starts.push(start);
+        starts.push(frames - SIZE);
+    }
+
+    const beat = new Float32Array(frames).fill(-1000), downbeat = new Float32Array(frames).fill(-1000), permissive = new Float32Array(frames).fill(-1000);
+    const central = new Float32Array(frames).fill(-1e9), clear = new Float32Array(frames).fill(-1e9);
+    for (const start of starts) {
+        const absStart = first + start;
+        let pass = cache?.get(absStart);
+        if (!pass) {
+            pass = await runSinglePass(session, mel, absStart, signal);
+            cache?.set(absStart, pass);
+        } else {
+            signal?.throwIfAborted();
+        }
+        const { beat: b, downbeat: d, clarity } = pass;
+        for (let i = 0; i < SIZE; i++) {
+            // Distance from the nearer edge of the pass; the true ends of the audio count as fully central.
+            let centre = Math.fround(Math.min(i, SIZE - 1 - i) / (SIZE / 2));
+            if ((start === 0 && i < SIZE / 2) || (start === frames - SIZE && i >= SIZE / 2)) centre = 1;
+            if (centre > central[start + i]) { beat[start + i] = b[i]; downbeat[start + i] = d[i]; central[start + i] = centre; }
+            let score = Math.fround(clarity[i] + 0.15 * centre);
+            if ((start > 0 && i < 25) || (start < frames - SIZE && i >= SIZE - 25)) score = -1e8;      // never the very edge of a pass
+            if (score > clear[start + i]) { permissive[start + i] = b[i]; clear[start + i] = score; }
+        }
+        progress(1);
+    }
+    return { beat, downbeat, permissive };
+}
+
 /**
  * Run the model over frames first..last with passes that overlap, so every frame is heard with plenty of
  * context on both sides. The beat and downbeat scores of a frame come from the pass in which it is most
@@ -32,49 +138,7 @@ const gaps = (times: ArrayLike<number>) => Float64Array.from({ length: Math.max(
  */
 export async function overlappedScores(session: ort.InferenceSession, mel: Float32Array, first = 0, last = mel.length / BANDS,
     progress: (passes: number) => void = () => {}, signal?: AbortSignal): Promise<Scores> {
-    const frames = last - first;
-    if (frames <= SIZE) {
-        const result = await inferBeatThis(session, frames,
-            async (start, count) => mel.slice((first + start) * BANDS, (first + start + count) * BANDS), undefined, signal);
-        const beat = result.scores.filter((_, i) => i % 2 === 0), downbeat = result.scores.filter((_, i) => i % 2 === 1);
-        progress(1);
-        return { beat, downbeat, permissive: beat.slice() };
-    }
-    const starts: number[] = [];
-    for (let start = 0; start < frames - SIZE; start += HOP) starts.push(start);
-    starts.push(frames - SIZE);
-    const beat = new Float32Array(frames).fill(-1000), downbeat = new Float32Array(frames).fill(-1000), permissive = new Float32Array(frames).fill(-1000);
-    const central = new Float32Array(frames).fill(-1e9), clear = new Float32Array(frames).fill(-1e9);
-    for (const start of starts) {
-        signal?.throwIfAborted();
-        const spect = new ort.Tensor('float32', mel.slice((first + start) * BANDS, (first + start + SIZE) * BANDS), [1, SIZE, BANDS]);
-        let result: ort.InferenceSession.ReturnType | undefined;
-        try {
-            result = await session.run({ spect });
-            signal?.throwIfAborted();
-            const b = result.beat?.data, d = result.downbeat?.data;
-            if (!(b instanceof Float32Array) || !(d instanceof Float32Array) || b.length !== SIZE || d.length !== SIZE
-                || b.some(value => !Number.isFinite(value)) || d.some(value => !Number.isFinite(value))) {
-                throw new TypeError('Invalid Beat This model output.');
-            }
-            // How clearly this pass hears a beat around each frame, smoothed over about 3 s.
-            const clarity = uniformFilter(maximumFilter(Float32Array.from(b, sigmoid), 25), 150);
-            for (let i = 0; i < SIZE; i++) {
-                // Distance from the nearer edge of the pass; the true ends of the audio count as fully central.
-                let centre = Math.fround(Math.min(i, SIZE - 1 - i) / (SIZE / 2));
-                if ((start === 0 && i < SIZE / 2) || (start === frames - SIZE && i >= SIZE / 2)) centre = 1;
-                if (centre > central[start + i]) { beat[start + i] = b[i]; downbeat[start + i] = d[i]; central[start + i] = centre; }
-                let score = Math.fround(clarity[i] + 0.15 * centre);
-                if ((start > 0 && i < 25) || (start < frames - SIZE && i >= SIZE - 25)) score = -1e8;      // never the very edge of a pass
-                if (score > clear[start + i]) { permissive[start + i] = b[i]; clear[start + i] = score; }
-            }
-        } finally {
-            spect.dispose();
-            for (const tensor of Object.values(result ?? {})) tensor.dispose();
-        }
-        progress(1);
-    }
-    return { beat, downbeat, permissive };
+    return overlappedScoresWithCache(session, mel, first, last, progress, signal);
 }
 
 /** How many model passes `overlappedScores` makes for this many frames. */
@@ -190,18 +254,22 @@ export async function inferSongs(session: ort.InferenceSession, mel: Float32Arra
     signal?: AbortSignal, options: SongOptions = {}) {
     const frames = mel.length / BANDS;
     if (!Number.isSafeInteger(frames) || frames < 1) throw new RangeError('Invalid feature frame count.');
-    // The second round is at most a little longer than the first, so plan for twice the first.
     let completed = 0;
-    const total = 2 * passCount(frames), step = (passes: number) => progress('Beat This inference', completed += passes, total);
+    const cache = new Map<number, CachedPass>();
+    const firstPasses = passCount(frames);
+    let total = firstPasses;
+    const step = (passes: number) => progress('Beat This inference', completed += passes, total);
     progress('Beat This inference', 0, total);
-    let scores = await overlappedScores(session, mel, 0, frames, step, signal);
+    let scores = await overlappedScoresWithCache(session, mel, 0, frames, step, signal, cache, false);
     const first = fillHoles(postprocess(scores.beat, scores.downbeat).beats, scores.permissive);
     const changes = first.length > 8 ? detectChanges(mel, first, options) : [];
     if (changes.length) {
         const cuts = [0, ...changes.map(time => round(time * FRAME_RATE)).filter(frame => frame > 50 && frame < frames - 50), frames];
+        // Update total with the exact number of boundary/song passes needed in round 2 (typically <= 2 per cut).
+        for (let i = 0; i < cuts.length - 1; i++) total += passCount(cuts[i + 1] - cuts[i]);
         const alone: Scores = { beat: new Float32Array(frames), downbeat: new Float32Array(frames), permissive: new Float32Array(frames) };
         for (let i = 0; i < cuts.length - 1; i++) {
-            const song = await overlappedScores(session, mel, cuts[i], cuts[i + 1], step, signal);
+            const song = await overlappedScoresWithCache(session, mel, cuts[i], cuts[i + 1], step, signal, cache, true);
             for (const key of ['beat', 'downbeat', 'permissive'] as const) alone[key].set(song[key], cuts[i]);
         }
         scores = preferContext(scores, alone, changes);
